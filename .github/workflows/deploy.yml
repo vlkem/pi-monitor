@@ -30,16 +30,17 @@ jobs:
 
       - name: Pull and restart service on Raspberry Pi
         env:
-          PI_SSH_TARGET: ${{ secrets.PI_SSH_TARGET }}
-          PI_DEPLOY_PATH: ${{ vars.PI_DEPLOY_PATH || '~/bots/pi-monitor' }}
+            PI_SSH_TARGET: ${{ secrets.PI_SSH_TARGET }}
+            PI_DEPLOY_PATH: ${{ vars.PI_DEPLOY_PATH || '~/bots/pi-monitor' }}
         run: |
-          ssh -o StrictHostKeyChecking=no "$PI_SSH_TARGET" "bash -s" << EOF
-            set -e
-            DEPLOY_DIR="${PI_DEPLOY_PATH/#\~/$HOME}"
-            cd "\$DEPLOY_DIR"
-            git fetch origin main
-            git reset --hard origin/main
-            ~/.local/bin/uv sync --frozen --no-dev
-            sudo /usr/bin/systemctl restart pi-monitor
-          EOF
+            ssh -o StrictHostKeyChecking=no "$PI_SSH_TARGET" "PI_DEPLOY_PATH=\"$PI_DEPLOY_PATH\" bash -s" << 'EOF'
+                set -e
+                DEPLOY_DIR="${PI_DEPLOY_PATH/#\~/$HOME}"
+                cd "$DEPLOY_DIR"
+                git fetch origin main
+                git reset --hard origin/main
+                ~/.local/bin/uv sync --frozen --no-dev
+                sudo /usr/bin/systemctl restart pi-monitor
+            EOF
+
 

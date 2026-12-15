@@ -46,9 +46,9 @@ See `.env.example` for all supported environment variables:
 
 ```bash
 # Install uv (if not already installed)
-curl -LsSf [https://astral.sh/uv/install.sh](https://astral.sh/uv/install.sh) | sh
+curl -LsSf https://astral.sh/uv/install.sh | sh
 
-git clone [https://github.com/](https://github.com/)vlkem/pi-monitor.git
+git clone https://github.com/vlkem/pi-monitor.git
 cd pi-monitor
 ~/.local/bin/uv sync --frozen --no-dev
 ```

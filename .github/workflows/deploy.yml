@@ -36,7 +36,9 @@ jobs:
           ssh -o StrictHostKeyChecking=no "$PI_SSH_TARGET" << 'EOF'
             set -e
             cd ~/bots/pi-monitor
-            git pull origin main
+            git fetch origin main
+            git reset --hard origin/main
             ~/.local/bin/uv sync --frozen --no-dev
             sudo /usr/bin/systemctl restart pi-monitor
           EOF
+

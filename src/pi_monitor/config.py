@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     temp_alert_c: float = 75.0
     disk_alert_pct: float = 85.0
     check_interval_sec: int = 60
+    notify_container_restart: bool = True
 
 
 settings = Settings()

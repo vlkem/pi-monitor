@@ -13,6 +13,7 @@ class ContainerInfo:
     name: str
     status: str
     running: bool
+    started_at: str
 
 
 def _run_cmd(cmd: list[str], timeout: int = 5) -> str:
@@ -134,7 +135,15 @@ def list_containers_sync() -> list[ContainerInfo]:
     try:
         items = client.containers.list(all=True)
         return sorted(
-            [ContainerInfo(name=c.name, status=c.status, running=(c.status == "running")) for c in items],
+            [
+                ContainerInfo(
+                    name=c.name,
+                    status=c.status,
+                    running=(c.status == "running"),
+                    started_at=str((c.attrs.get("State") or {}).get("StartedAt") or ""),
+                )
+                for c in items
+            ],
             key=lambda x: x.name,
         )
     finally:

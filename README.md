@@ -7,7 +7,7 @@ A lightweight Telegram bot for monitoring and managing a **Raspberry Pi** (teste
 - **📊 Single-Message Dashboard:** CPU temperature, power/throttling status (`vcgencmd`), progress bars for CPU, RAM, and disk usage, uptime, and a live count of running Docker containers.
 - **🐳 Docker Management:** List all containers with live statuses, view the last 30 lines of logs, restart, start/stop, and safely prune dangling images.
 - **🌐 Tailscale Integration:** Quick overview of `tailscale status` and `tailscale funnel status`.
-- **🔔 Background Alerts:** Automatic notifications for CPU overheating, low disk space, and Docker container stops or recoveries.
+- **🔔 Background Alerts:** Automatic notifications for CPU overheating, low disk space, Docker container stops or recoveries, and container restarts.
 - **♻️ Safe Host Reboot:** Reboot the Raspberry Pi with an inline confirmation prompt.
 - **🔒 Private by Design:** Strictly locked to a single `ADMIN_ID`; all other users are silently ignored.
 
@@ -28,6 +28,17 @@ A lightweight Telegram bot for monitoring and managing a **Raspberry Pi** (teste
 | `/tailscale` | Tailscale and Funnel status |
 | `/prune` | Prune dangling Docker images |
 | `/reboot` | Reboot the Raspberry Pi (with confirmation) |
+
+## Configuration
+
+See `.env.example` for all supported environment variables:
+
+- `BOT_TOKEN` — Telegram bot token from `@BotFather` (required).
+- `ADMIN_ID` — Numeric Telegram user ID allowed to use the bot (required).
+- `TEMP_ALERT_C` — CPU temperature alert threshold in Celsius (default: `75.0`).
+- `DISK_ALERT_PCT` — Root disk usage alert threshold in percent (default: `85.0`).
+- `CHECK_INTERVAL_SEC` — Background check interval in seconds (default: `60`).
+- `NOTIFY_CONTAINER_RESTART` — Send a notification when a running container restarts (default: `true`).
 
 ## Installation on Raspberry Pi
 

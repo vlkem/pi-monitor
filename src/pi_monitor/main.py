@@ -230,6 +230,8 @@ async def cb_reboot_yes(call: CallbackQuery) -> None:
 
 async def alert_loop(bot: Bot) -> None:
     known_down: set[str] = set()
+    known_started_at: dict[str, str] = {}
+    initialized = False
     temp_alerted = False
     disk_alerted = False
 
@@ -260,7 +262,18 @@ async def alert_loop(bot: Bot) -> None:
                 disk_alerted = False
 
             containers = await list_containers()
+            if not initialized:
+                for c in containers:
+                    if c.started_at:
+                        known_started_at[c.name] = c.started_at
+                    if not c.running:
+                        known_down.add(c.name)
+                initialized = True
+                continue
+
             for c in containers:
+                prev_started = known_started_at.get(c.name)
+
                 if not c.running and c.name not in known_down:
                     known_down.add(c.name)
                     await bot.send_message(
@@ -275,6 +288,21 @@ async def alert_loop(bot: Bot) -> None:
                         f"✅ Container <b>{html.escape(c.name)}</b> is back online.",
                         parse_mode="HTML",
                     )
+                elif (
+                    c.running
+                    and settings.notify_container_restart
+                    and c.started_at
+                    and prev_started
+                    and c.started_at != prev_started
+                ):
+                    await bot.send_message(
+                        settings.admin_id,
+                        f"🔄 Container <b>{html.escape(c.name)}</b> restarted.",
+                        parse_mode="HTML",
+                    )
+
+                if c.started_at:
+                    known_started_at[c.name] = c.started_at
         except Exception:
             logging.exception("Alert loop error")
 

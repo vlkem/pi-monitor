@@ -95,6 +95,57 @@ sudo systemctl status pi-monitor --no-pager
 journalctl -u pi-monitor -f
 ```
 
+## Automated Deployment (GitHub Actions & Tailscale)
+
+The repository includes a `.github/workflows/deploy.yml` workflow that runs `ruff` checks, connects the GitHub runner to your tailnet via **Tailscale**, pulls the latest code onto your Raspberry Pi over SSH, syncs dependencies with `uv`, and restarts the `pi-monitor` `systemd` service.
+
+### 1. Configure Tailscale ACL & Tags
+
+Allow GitHub Actions runners tagged with `tag:ci` to reach your Raspberry Pi over SSH in your Tailscale **Access Controls** policy:
+
+```json
+{
+  "tagOwners": {
+    "tag:ci": ["autogroup:admin"]
+  },
+  "acls": [
+    {
+      "action": "accept",
+      "src": ["tag:ci"],
+      "dst": ["<your-pi-hostname>:22"]
+    }
+  ]
+}
+```
+
+### 2. Create a Tailscale OAuth Client
+
+1. In the Tailscale admin console, go to **Settings → Trust credentials** (or **OAuth clients**) and create a new OAuth client.
+2. Assign it the tag `tag:ci` and write permissions for devices/auth keys as required by `tailscale/github-action`.
+3. Copy the generated **Client ID** and **Client Secret**.
+
+### 3. Add GitHub Secrets and Variables
+
+In your GitHub repository, open **Settings → Secrets and variables → Actions**:
+
+#### Secrets
+| Name | Value | Example |
+| :--- | :--- | :--- |
+| `TS_OAUTH_CLIENT_ID` | Tailscale OAuth client ID | `k123abc456def` |
+| `TS_OAUTH_SECRET` | Tailscale OAuth client secret | `tskey-client-...` |
+| `PI_SSH_TARGET` | SSH user and Tailscale hostname/IP of your Pi | `pi@raspberrypi` |
+
+#### Variables (Optional)
+| Name | Value | Default |
+| :--- | :--- | :--- |
+| `PI_DEPLOY_PATH` | Project directory path on the Raspberry Pi | `~/bots/pi-monitor` |
+
+### 4. Verify SSH Access from the Pi User
+
+Make sure the SSH public key used for deployment is added to `~/.ssh/authorized_keys` for the `<user>` account on your Raspberry Pi, and that the `sudoers` rule from the installation steps allows passwordless `systemctl restart pi-monitor`.
+
+Once configured, pushing to `main` automatically lints the code and restarts `pi-monitor` on your Raspberry Pi.
+
 ## Development
 
 ```bash

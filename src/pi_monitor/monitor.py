@@ -1,0 +1,201 @@
+import asyncio
+import subprocess
+import time
+from dataclasses import dataclass
+from datetime import datetime
+
+import docker
+import psutil
+
+
+@dataclass(slots=True)
+class ContainerInfo:
+    name: str
+    status: str
+    running: bool
+
+
+def _run_cmd(cmd: list[str], timeout: int = 5) -> str:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return (res.stdout or res.stderr).strip()
+    except FileNotFoundError:
+        return "n/a"
+    except Exception as err:
+        return f"err: {err}"
+
+
+def _read_cpu_temp() -> float | None:
+    out = _run_cmd(["vcgencmd", "measure_temp"])
+    if out.startswith("temp="):
+        try:
+            return float(out.split("=")[1].replace("'C", ""))
+        except ValueError:
+            pass
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp", encoding="utf-8") as f:
+            return round(int(f.read().strip()) / 1000.0, 1)
+    except OSError:
+        return None
+
+
+def _format_uptime() -> str:
+    sec = int(time.time() - psutil.boot_time())
+    days, rem = divmod(sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    parts.append(f"{mins}m")
+    return " ".join(parts)
+
+
+def _bar(pct: float, width: int = 10) -> str:
+    filled = round(max(0.0, min(100.0, pct)) / 100 * width)
+    return "▰" * filled + "▱" * (width - filled)
+
+
+def _level_icon(val: float, warn: float, crit: float) -> str:
+    if val >= crit:
+        return "🔴"
+    if val >= warn:
+        return "🟡"
+    return "🟢"
+
+
+def get_system_summary_sync() -> tuple[str, float | None, float]:
+    cpu = psutil.cpu_percent(interval=0.4)
+    ram = psutil.virtual_memory()
+    disk = psutil.disk_usage("/")
+    temp = _read_cpu_temp()
+    throttled = _run_cmd(["vcgencmd", "get_throttled"])
+    load1, _, _ = psutil.getloadavg()
+
+    docker_ok = True
+    try:
+        containers = list_containers_sync()
+        running = sum(1 for c in containers if c.running)
+        total = len(containers)
+        docker_ok = running == total
+        docker_icon = "🟢" if docker_ok else "🔴"
+        docker_str = f"<code>{running} / {total} running</code> {docker_icon}"
+    except Exception:
+        docker_ok = False
+        docker_str = "<code>unavailable</code> 🔴"
+
+    temp_str = f"{temp:.1f}°C" if temp is not None else "n/a"
+    temp_icon = _level_icon(temp, warn=65.0, crit=75.0) if temp is not None else "⚪"
+    power_ok = "0x0" in throttled
+    power_str = "<code>OK</code> ✅" if power_ok else f"<code>{throttled}</code> ⚠️"
+
+    has_crit = not docker_ok or not power_ok or (temp is not None and temp >= 75.0) or disk.percent >= 85.0
+    has_warn = (temp is not None and temp >= 65.0) or ram.percent >= 85.0 or disk.percent >= 75.0
+    if has_crit:
+        badge = "🔴 Attention required"
+    elif has_warn:
+        badge = "🟡 Elevated load"
+    else:
+        badge = "🟢 All systems operational"
+
+    now_str = datetime.now().strftime("%H:%M:%S")
+
+    text = (
+        f"🍓 <b>Raspberry Pi 5</b>  •  <code>{badge}</code>\n\n"
+        "<blockquote>"
+        f"🌡 <b>Temp:</b> <code>{temp_str}</code> {temp_icon}  |  ⚡ <b>Power:</b> {power_str}\n"
+        f"🧠 <b>CPU:</b>  <code>{_bar(cpu)}</code> <b>{cpu:.0f}%</b> <i>(load {load1:.2f})</i>\n"
+        f"💾 <b>RAM:</b>  <code>{_bar(ram.percent)}</code> <b>{ram.percent:.0f}%</b> "
+        f"<i>({ram.used / 1024**3:.2f}/{ram.total / 1024**3:.2f} GB)</i>\n"
+        f"💿 <b>Disk:</b> <code>{_bar(disk.percent)}</code> <b>{disk.percent:.0f}%</b> "
+        f"<i>({disk.used / 1024**3:.1f}/{disk.total / 1024**3:.1f} GB)</i>"
+        "</blockquote>\n\n"
+        f"🐳 <b>Docker:</b> {docker_str}\n"
+        f"⏱ <b>Uptime:</b> <code>{_format_uptime()}</code>  •  🕒 <code>{now_str}</code>"
+    )
+    return text, temp, disk.percent
+
+
+def get_tailscale_summary_sync() -> str:
+    status = _run_cmd(["tailscale", "status"])
+    funnel = _run_cmd(["tailscale", "funnel", "status"])
+    return (
+        "🌐 <b>Tailscale Status</b>\n"
+        f"<pre>{status[:1500]}</pre>\n\n"
+        "🔀 <b>Tailscale Funnel</b>\n"
+        f"<pre>{funnel[:1000]}</pre>"
+    )
+
+
+def list_containers_sync() -> list[ContainerInfo]:
+    client = docker.from_env()
+    try:
+        items = client.containers.list(all=True)
+        return sorted(
+            [ContainerInfo(name=c.name, status=c.status, running=(c.status == "running")) for c in items],
+            key=lambda x: x.name,
+        )
+    finally:
+        client.close()
+
+
+def container_action_sync(name: str, action: str) -> str:
+    client = docker.from_env()
+    try:
+        c = client.containers.get(name)
+        if action == "restart":
+            c.restart(timeout=10)
+            return f"🔄 Container <b>{name}</b> restarted."
+        if action == "stop":
+            c.stop(timeout=10)
+            return f"⏹ Container <b>{name}</b> stopped."
+        if action == "start":
+            c.start()
+            return f"▶️ Container <b>{name}</b> started."
+        if action == "logs":
+            raw = c.logs(tail=30).decode("utf-8", errors="replace").strip()
+            return raw[-3500:] if raw else "(logs are empty)"
+        return "Unknown action."
+    finally:
+        client.close()
+
+
+def prune_docker_sync() -> str:
+    client = docker.from_env()
+    try:
+        res = client.images.prune(filters={"dangling": True})
+        reclaimed_mb = res.get("SpaceReclaimed", 0) / (1024 * 1024)
+        deleted = len(res.get("ImagesDeleted") or [])
+        return f"🧹 Removed images: <b>{deleted}</b>, reclaimed: <b>{reclaimed_mb:.1f} MB</b>."
+    finally:
+        client.close()
+
+
+def reboot_host_sync() -> str:
+    return _run_cmd(["sudo", "/sbin/reboot"])
+
+
+async def get_system_summary() -> tuple[str, float | None, float]:
+    return await asyncio.to_thread(get_system_summary_sync)
+
+
+async def get_tailscale_summary() -> str:
+    return await asyncio.to_thread(get_tailscale_summary_sync)
+
+
+async def list_containers() -> list[ContainerInfo]:
+    return await asyncio.to_thread(list_containers_sync)
+
+
+async def container_action(name: str, action: str) -> str:
+    return await asyncio.to_thread(container_action_sync, name, action)
+
+
+async def prune_docker() -> str:
+    return await asyncio.to_thread(prune_docker_sync)
+
+
+async def reboot_host() -> str:
+    return await asyncio.to_thread(reboot_host_sync)

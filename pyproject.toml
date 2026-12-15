@@ -1,0 +1,32 @@
+[project]
+name = "pi-monitor"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "vlkem", email = "vladcube555@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "aiogram>=3.34.0",
+    "docker>=7.2.0",
+    "psutil>=7.2.2",
+    "pydantic-settings>=2.16.4",
+]
+
+[project.scripts]
+pi-monitor = "pi_monitor.main:run"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["UP", "I", "E", "W", "F", "B", "C4", "RUF", "FURB"]
+ignore = ["E501", "RUF001", "RUF002", "RUF003"]
+

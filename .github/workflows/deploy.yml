@@ -1,0 +1,42 @@
+name: CI/CD Pi Monitor
+
+on:
+  push:
+    branches: ["main"]
+
+jobs:
+  lint-and-deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Lint and Format Check (Ruff)
+        run: |
+          uvx ruff check .
+          uvx ruff format --check .
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          log-mode: normal
+
+      - name: Pull and restart service on Raspberry Pi
+        env:
+          PI_SSH_TARGET: ${{ secrets.PI_SSH_TARGET }}
+        run: |
+          ssh -o StrictHostKeyChecking=no "$PI_SSH_TARGET" << 'EOF'
+            set -e
+            cd ~/bots/pi-monitor
+            git pull origin main
+            ~/.local/bin/uv sync --frozen --no-dev
+            sudo /usr/bin/systemctl restart pi-monitor
+          EOF

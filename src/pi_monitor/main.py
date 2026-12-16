@@ -88,7 +88,10 @@ def chart_kb(hours: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [btn(6), btn(12), btn(24)],
-            [InlineKeyboardButton(text="🔄 Refresh", callback_data=f"chart:{hours}")],
+            [
+                InlineKeyboardButton(text="🔄 Refresh", callback_data=f"chart:{hours}"),
+                InlineKeyboardButton(text="⬅️ Back", callback_data="dash"),
+            ],
         ]
     )
 
@@ -125,8 +128,13 @@ async def _build_docker_view() -> tuple[str, InlineKeyboardMarkup]:
 
 async def _edit_or_send(call: CallbackQuery, text: str, kb: InlineKeyboardMarkup) -> None:
     if isinstance(call.message, Message):
-        with contextlib.suppress(Exception):
-            await call.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+        if call.message.photo:
+            await call.message.answer(text, parse_mode="HTML", reply_markup=kb)
+            with contextlib.suppress(Exception):
+                await call.message.delete()
+        else:
+            with contextlib.suppress(Exception):
+                await call.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
     await call.answer()
 
 
@@ -198,13 +206,13 @@ async def cb_chart(call: CallbackQuery) -> None:
     if not call.data or not isinstance(call.message, Message):
         return
     hours = int(call.data.removeprefix("chart:"))
-    await call.answer("Rendering chart...")
 
     img_bytes = await render_metrics_chart(hours=hours)
     if not img_bytes:
-        await call.message.answer("⏳ Not enough data yet. Wait a couple of minutes for metrics to collect.")
+        await call.answer("⏳ Not enough data yet. Wait a couple of minutes.", show_alert=True)
         return
 
+    await call.answer()
     photo = BufferedInputFile(img_bytes, filename=f"pi_metrics_{hours}h.png")
     caption = f"📈 <b>Raspberry Pi 5 metrics ({hours}h)</b>"
 
@@ -221,6 +229,8 @@ async def cb_chart(call: CallbackQuery) -> None:
             parse_mode="HTML",
             reply_markup=chart_kb(hours),
         )
+        with contextlib.suppress(Exception):
+            await call.message.delete()
 
 
 @router.callback_query(F.data == "tailscale")

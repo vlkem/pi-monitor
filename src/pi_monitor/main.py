@@ -89,8 +89,8 @@ def chart_kb(hours: int) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [btn(6), btn(12), btn(24)],
             [
-                InlineKeyboardButton(text="🔄 Refresh", callback_data=f"chart:{hours}"),
                 InlineKeyboardButton(text="⬅️ Back", callback_data="dash"),
+                InlineKeyboardButton(text="🔄 Refresh", callback_data=f"chart:{hours}"),
             ],
         ]
     )
@@ -119,8 +119,8 @@ async def _build_docker_view() -> tuple[str, InlineKeyboardMarkup]:
         rows.append([InlineKeyboardButton(text=f"{icon} {c.name} ({c.status})", callback_data=f"c:{c.name}")])
     rows.append(
         [
-            InlineKeyboardButton(text="🔄 Refresh", callback_data="docker"),
             InlineKeyboardButton(text="⬅️ Back", callback_data="dash"),
+            InlineKeyboardButton(text="🔄 Refresh", callback_data="docker"),
         ]
     )
     return "🐳 <b>Docker Containers:</b>\nSelect a container to manage.", InlineKeyboardMarkup(inline_keyboard=rows)
@@ -445,8 +445,8 @@ async def cb_container_action(call: CallbackQuery) -> None:
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="📄 Refresh logs", callback_data=f"act:logs:{name}"),
                 InlineKeyboardButton(text="⬅️ Back", callback_data=f"c:{name}"),
+                InlineKeyboardButton(text="📄 Refresh logs", callback_data=f"act:logs:{name}"),
             ]
         ]
     )

@@ -5,6 +5,8 @@ import logging
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BotCommand,
     CallbackQuery,
@@ -16,11 +18,15 @@ from aiogram.types import (
 from pi_monitor.config import settings
 from pi_monitor.monitor import (
     container_action,
+    format_docker_time,
+    get_container_env,
+    get_container_info,
     get_system_summary,
     get_tailscale_summary,
     list_containers,
     prune_docker,
     reboot_host,
+    update_container_env,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -28,6 +34,28 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 router = Router()
 router.message.filter(F.from_user.id == settings.admin_id)
 router.callback_query.filter(F.from_user.id == settings.admin_id)
+
+SECRET_PATTERNS = ("TOKEN", "SECRET", "PASS", "KEY", "AUTH", "CREDENTIAL", "DSN", "COOKIE")
+
+
+def _is_secret_key(key: str) -> bool:
+    upper = key.upper()
+    return any(p in upper for p in SECRET_PATTERNS)
+
+
+def _format_env_line(line: str, reveal: bool = False) -> str:
+    if "=" not in line:
+        return line
+    key, val = line.split("=", 1)
+    if not reveal and _is_secret_key(key) and val:
+        # Оставляем первые 2 и последние 2 символа, если значение длинное
+        masked = f"{val[:2]}***{val[-2:]}" if len(val) > 8 else "******"
+        return f"{key}={masked}"
+    return line
+
+
+class EnvEditState(StatesGroup):
+    waiting_input = State()
 
 
 def main_menu_kb() -> InlineKeyboardMarkup:
@@ -148,24 +176,183 @@ async def cb_docker(call: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data.startswith("c:"))
-async def cb_container_menu(call: CallbackQuery) -> None:
+async def cb_container_menu(call: CallbackQuery, state: FSMContext) -> None:
     if not call.data:
         return
+    await state.clear()
     name = call.data.removeprefix("c:")
+
+    try:
+        info = await get_container_info(name)
+        icon = "🟢" if info.running else "🔴"
+        details = (
+            f"🐳 Container: <b>{html.escape(name)}</b>\n\n"
+            f"📌 <b>Status:</b> {icon} <code>{html.escape(info.status)}</code>\n"
+            f"🛠 <b>Created:</b> <code>{format_docker_time(info.created_at)}</code>\n"
+            f"🚀 <b>Started:</b> <code>{format_docker_time(info.started_at)}</code>"
+        )
+    except Exception as err:
+        details = f"🐳 Container: <b>{html.escape(name)}</b>\n❌ Error: {html.escape(str(err))}"
+
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="📄 Logs (30)", callback_data=f"act:logs:{name}"),
-                InlineKeyboardButton(text="🔄 Restart", callback_data=f"act:restart:{name}"),
+                InlineKeyboardButton(text="⚙️ Env", callback_data=f"env:view:{name}"),
             ],
             [
+                InlineKeyboardButton(text="🔄 Restart", callback_data=f"act:restart:{name}"),
                 InlineKeyboardButton(text="▶️ Start", callback_data=f"act:start:{name}"),
                 InlineKeyboardButton(text="⏹ Stop", callback_data=f"act:stop:{name}"),
             ],
             [InlineKeyboardButton(text="⬅️ Back to list", callback_data="docker")],
         ]
     )
-    await _edit_or_send(call, f"🐳 Container: <b>{html.escape(name)}</b>", kb)
+    await _edit_or_send(call, details, kb)
+
+
+@router.callback_query(F.data.startswith(("env:view:", "env:raw:")))
+async def cb_env_view(call: CallbackQuery, state: FSMContext) -> None:
+    if not call.data:
+        return
+    await state.clear()
+
+    reveal = call.data.startswith("env:raw:")
+    name = call.data.split(":", 2)[2]
+
+    try:
+        envs = await get_container_env(name)
+        formatted = [_format_env_line(line, reveal=reveal) for line in envs]
+        body = "\n".join(formatted) if formatted else "(no env variables)"
+        if len(body) > 3500:
+            body = body[:3500] + "\n... (truncated)"
+        mode_note = " <i>(secrets visible)</i>" if reveal else ""
+        text = f"⚙️ <b>ENV for {html.escape(name)}</b>{mode_note}:\n<pre>{html.escape(body)}</pre>"
+    except Exception as err:
+        text = f"❌ Error reading ENV: {html.escape(str(err))}"
+
+    toggle_btn = (
+        InlineKeyboardButton(text="🙈 Hide secrets", callback_data=f"env:view:{name}")
+        if reveal
+        else InlineKeyboardButton(text="👁 Show secrets", callback_data=f"env:raw:{name}")
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✏️ Edit / Add ENV", callback_data=f"env:edit:{name}"),
+                toggle_btn,
+            ],
+            [InlineKeyboardButton(text="⬅️ Back", callback_data=f"c:{name}")],
+        ]
+    )
+    await _edit_or_send(call, text, kb)
+
+
+@router.callback_query(F.data.startswith("env:edit:"))
+async def cb_env_edit_start(call: CallbackQuery, state: FSMContext) -> None:
+    if not call.data:
+        return
+    name = call.data.removeprefix("env:edit:")
+    await state.set_state(EnvEditState.waiting_input)
+    await state.update_data(container_name=name)
+
+    text = (
+        f"✏️ <b>Edit ENV for {html.escape(name)}</b>\n\n"
+        "Send variables (one per line):\n"
+        "• <code>KEY=VALUE</code> — set or update\n"
+        "• <code>-KEY</code> — remove variable\n\n"
+        "<i>Container will be recreated to apply changes.</i>"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="❌ Cancel", callback_data=f"env:view:{name}")]]
+    )
+    await _edit_or_send(call, text, kb)
+
+
+router.message(EnvEditState.waiting_input)
+
+
+async def msg_env_edit_input(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    name: str = data["container_name"]
+    raw_lines = [line.strip() for line in (message.text or "").splitlines() if line.strip()]
+
+    # Удаляем сообщение пользователя, чтобы секреты не оставались в истории чата
+    with contextlib.suppress(Exception):
+        await message.delete()
+
+    changes: dict[str, str | None] = {}
+    for line in raw_lines:
+        if line.startswith("-") and "=" not in line:
+            key = line[1:].strip()
+            if key:
+                changes[key] = None
+        elif "=" in line:
+            key, val = line.split("=", 1)
+            key = key.strip()
+            if key:
+                changes[key] = val
+
+    if not changes:
+        await message.answer("⚠️ Invalid format. Send <code>KEY=VALUE</code> or <code>-KEY</code>.", parse_mode="HTML")
+        return
+
+    await state.update_data(changes=changes)
+
+    preview_lines = []
+    for k, v in changes.items():
+        if v is None:
+            preview_lines.append(f"➖ <code>{html.escape(k)}</code>")
+        else:
+            shown = _format_env_line(f"{k}={v}", reveal=False)
+            preview_lines.append(f"✏️ <code>{html.escape(shown)}</code>")
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Apply & Restart", callback_data="env:apply:1")],
+            [InlineKeyboardButton(text="💾 Apply without starting", callback_data="env:apply:0")],
+            [InlineKeyboardButton(text="❌ Cancel", callback_data=f"env:view:{name}")],
+        ]
+    )
+    await message.answer(
+        f"Confirm ENV changes for <b>{html.escape(name)}</b>:\n\n" + "\n".join(preview_lines),
+        parse_mode="HTML",
+        reply_markup=kb,
+    )
+
+
+@router.callback_query(F.data.startswith("env:apply:"))
+async def cb_env_apply(call: CallbackQuery, state: FSMContext) -> None:
+    if not call.data:
+        return
+    data = await state.get_data()
+    name: str | None = data.get("container_name")
+    changes: dict[str, str | None] | None = data.get("changes")
+    await state.clear()
+
+    if not name or not changes:
+        await call.answer("Session expired, try again.", show_alert=True)
+        return
+
+    restart = call.data.endswith(":1")
+    await call.answer("Recreating container...")
+
+    try:
+        res = await update_container_env(name, changes, restart=restart)
+    except Exception as err:
+        res = f"❌ Failed to update ENV: {html.escape(str(err))}"
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="⚙️ View ENV", callback_data=f"env:view:{name}"),
+                InlineKeyboardButton(text="⬅️ Container", callback_data=f"c:{name}"),
+            ]
+        ]
+    )
+    if isinstance(call.message, Message):
+        with contextlib.suppress(Exception):
+            await call.message.edit_text(res, parse_mode="HTML", reply_markup=kb)
 
 
 @router.callback_query(F.data.startswith("act:"))

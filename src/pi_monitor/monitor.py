@@ -1,4 +1,5 @@
 import asyncio
+import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -14,6 +15,20 @@ class ContainerInfo:
     status: str
     running: bool
     started_at: str
+    created_at: str
+
+
+def format_docker_time(iso_str: str) -> str:
+    """Конвертирует RFC3339-время Docker (с наносекундами) в локальное читаемое время."""
+    if not iso_str or iso_str.startswith("0001-01-01"):
+        return "never"
+    try:
+        # Обрезаем наносекунды до микросекунд (6 знаков) и меняем Z на +00:00
+        cleaned = re.sub(r"\.(\d{6})\d+", r".\1", iso_str).replace("Z", "+00:00")
+        dt = datetime.fromisoformat(cleaned).astimezone()
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return iso_str
 
 
 def _run_cmd(cmd: list[str], timeout: int = 5) -> str:
@@ -141,11 +156,127 @@ def list_containers_sync() -> list[ContainerInfo]:
                     status=c.status,
                     running=(c.status == "running"),
                     started_at=str((c.attrs.get("State") or {}).get("StartedAt") or ""),
+                    created_at=str(c.attrs.get("Created") or ""),
                 )
                 for c in items
             ],
             key=lambda x: x.name,
         )
+    finally:
+        client.close()
+
+
+def get_container_info_sync(name: str) -> ContainerInfo:
+    client = docker.from_env()
+    try:
+        c = client.containers.get(name)
+        return ContainerInfo(
+            name=c.name,
+            status=c.status,
+            running=(c.status == "running"),
+            started_at=str((c.attrs.get("State") or {}).get("StartedAt") or ""),
+            created_at=str(c.attrs.get("Created") or ""),
+        )
+    finally:
+        client.close()
+
+
+def get_container_env_sync(name: str) -> list[str]:
+    client = docker.from_env()
+    try:
+        c = client.containers.get(name)
+        return list((c.attrs.get("Config") or {}).get("Env") or [])
+    finally:
+        client.close()
+
+
+def update_container_env_sync(name: str, changes: dict[str, str | None], restart: bool = True) -> str:
+    """
+    Обновляет ENV контейнера и пересоздает его.
+    changes: {"KEY": "VALUE"} для установки/изменения, {"KEY": None} для удаления.
+    """
+    client = docker.from_env()
+    try:
+        old = client.containers.get(name)
+        attrs = old.attrs
+        was_running = old.status == "running"
+
+        config = attrs.get("Config") or {}
+        host_config = attrs.get("HostConfig") or {}
+        networks = (attrs.get("NetworkSettings") or {}).get("Networks") or {}
+
+        # Собираем словарь текущих ENV
+        env_map: dict[str, str] = {}
+        for item in config.get("Env") or []:
+            if "=" in item:
+                k, v = item.split("=", 1)
+                env_map[k] = v
+
+        # Применяем изменения
+        for k, v in changes.items():
+            if v is None:
+                env_map.pop(k, None)
+            else:
+                env_map[k] = v
+
+        new_env = [f"{k}={v}" for k, v in env_map.items()]
+
+        # Сетевая конфигурация (первая сеть при создании, остальные подключим после)
+        net_names = list(networks.keys())
+        networking_config = None
+        if net_names:
+            first_net = net_names[0]
+            first_cfg = networks[first_net]
+            networking_config = {
+                "EndpointsConfig": {
+                    first_net: {
+                        "Aliases": first_cfg.get("Aliases"),
+                        "IPAMConfig": first_cfg.get("IPAMConfig"),
+                    }
+                }
+            }
+
+        # Безопасная замена: останавливаем и переименовываем старый контейнер
+        backup_name = f"{name}_bak_{int(time.time())}"
+        if was_running:
+            old.stop(timeout=10)
+        old.rename(backup_name)
+
+        try:
+            created = client.api.create_container(
+                image=config.get("Image"),
+                name=name,
+                command=config.get("Cmd"),
+                entrypoint=config.get("Entrypoint"),
+                environment=new_env,
+                working_dir=config.get("WorkingDir") or None,
+                user=config.get("User") or None,
+                labels=config.get("Labels"),
+                volumes=list((config.get("Volumes") or {}).keys()) or None,
+                ports=list((config.get("ExposedPorts") or {}).keys()) or None,
+                host_config=host_config,
+                networking_config=networking_config,
+            )
+            new_container = client.containers.get(created["Id"])
+
+            # Подключаем дополнительные сети, если их было несколько
+            for extra_net in net_names[1:]:
+                net_obj = client.networks.get(extra_net)
+                extra_cfg = networks[extra_net]
+                net_obj.connect(new_container, aliases=extra_cfg.get("Aliases"))
+
+            if restart or was_running:
+                new_container.start()
+
+            old.remove(force=True)
+            status_note = "recreated and started" if (restart or was_running) else "recreated (stopped)"
+            return f"✅ Container <b>{name}</b> {status_note}."
+        except Exception:
+            # Откатываем старый контейнер при любой ошибке
+            old.rename(name)
+            if was_running:
+                old.start()
+            raise
     finally:
         client.close()
 
@@ -208,3 +339,15 @@ async def prune_docker() -> str:
 
 async def reboot_host() -> str:
     return await asyncio.to_thread(reboot_host_sync)
+
+
+async def get_container_info(name: str) -> ContainerInfo:
+    return await asyncio.to_thread(get_container_info_sync, name)
+
+
+async def get_container_env(name: str) -> list[str]:
+    return await asyncio.to_thread(get_container_env_sync, name)
+
+
+async def update_container_env(name: str, changes: dict[str, str | None], restart: bool = True) -> str:
+    return await asyncio.to_thread(update_container_env_sync, name, changes, restart)

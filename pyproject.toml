@@ -10,6 +10,7 @@ requires-python = ">=3.12"
 dependencies = [
     "aiogram>=3.34.0",
     "docker>=7.2.0",
+    "matplotlib>=3.11.2",
     "psutil>=7.2.2",
     "pydantic-settings>=2.16.4",
 ]

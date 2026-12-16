@@ -9,9 +9,11 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BotCommand,
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
     Message,
 )
 
@@ -26,6 +28,8 @@ from pi_monitor.monitor import (
     list_containers,
     prune_docker,
     reboot_host,
+    record_metrics,
+    render_metrics_chart,
     update_container_env,
 )
 
@@ -48,7 +52,6 @@ def _format_env_line(line: str, reveal: bool = False) -> str:
         return line
     key, val = line.split("=", 1)
     if not reveal and _is_secret_key(key) and val:
-        # Оставляем первые 2 и последние 2 символа, если значение длинное
         masked = f"{val[:2]}***{val[-2:]}" if len(val) > 8 else "******"
         return f"{key}={masked}"
     return line
@@ -66,10 +69,26 @@ def main_menu_kb() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="🐳 Containers", callback_data="docker"),
             ],
             [
+                InlineKeyboardButton(text="📈 Charts", callback_data="chart:24"),
                 InlineKeyboardButton(text="🌐 Tailscale", callback_data="tailscale"),
-                InlineKeyboardButton(text="🧹 Prune Docker", callback_data="prune"),
             ],
-            [InlineKeyboardButton(text="♻️ Reboot Pi", callback_data="reboot_ask")],
+            [
+                InlineKeyboardButton(text="🧹 Prune Docker", callback_data="prune"),
+                InlineKeyboardButton(text="♻️ Reboot Pi", callback_data="reboot_ask"),
+            ],
+        ]
+    )
+
+
+def chart_kb(hours: int) -> InlineKeyboardMarkup:
+    def btn(h: int) -> InlineKeyboardButton:
+        mark = "• " if h == hours else ""
+        return InlineKeyboardButton(text=f"{mark}{h}h", callback_data=f"chart:{h}")
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn(6), btn(12), btn(24)],
+            [InlineKeyboardButton(text="🔄 Refresh", callback_data=f"chart:{hours}")],
         ]
     )
 
@@ -118,6 +137,21 @@ async def cmd_status(message: Message) -> None:
     await message.answer(text, parse_mode="HTML", reply_markup=main_menu_kb())
 
 
+@router.message(Command("charts"))
+async def cmd_charts(message: Message) -> None:
+    img_bytes = await render_metrics_chart(hours=24)
+    if not img_bytes:
+        await message.answer("⏳ Not enough data yet. Wait a couple of minutes for metrics to collect.")
+        return
+    photo = BufferedInputFile(img_bytes, filename="pi_metrics_24h.png")
+    await message.answer_photo(
+        photo=photo,
+        caption="📈 <b>Raspberry Pi 5 metrics (24h)</b>",
+        parse_mode="HTML",
+        reply_markup=chart_kb(24),
+    )
+
+
 @router.message(Command("docker"))
 async def cmd_docker(message: Message) -> None:
     try:
@@ -157,6 +191,36 @@ async def cmd_reboot(message: Message) -> None:
 async def cb_dash(call: CallbackQuery) -> None:
     text, _, _ = await get_system_summary()
     await _edit_or_send(call, text, main_menu_kb())
+
+
+@router.callback_query(F.data.startswith("chart:"))
+async def cb_chart(call: CallbackQuery) -> None:
+    if not call.data or not isinstance(call.message, Message):
+        return
+    hours = int(call.data.removeprefix("chart:"))
+    await call.answer("Rendering chart...")
+
+    img_bytes = await render_metrics_chart(hours=hours)
+    if not img_bytes:
+        await call.message.answer("⏳ Not enough data yet. Wait a couple of minutes for metrics to collect.")
+        return
+
+    photo = BufferedInputFile(img_bytes, filename=f"pi_metrics_{hours}h.png")
+    caption = f"📈 <b>Raspberry Pi 5 metrics ({hours}h)</b>"
+
+    if call.message.photo:
+        with contextlib.suppress(Exception):
+            await call.message.edit_media(
+                media=InputMediaPhoto(media=photo, caption=caption, parse_mode="HTML"),
+                reply_markup=chart_kb(hours),
+            )
+    else:
+        await call.message.answer_photo(
+            photo=photo,
+            caption=caption,
+            parse_mode="HTML",
+            reply_markup=chart_kb(hours),
+        )
 
 
 @router.callback_query(F.data == "tailscale")
@@ -269,15 +333,12 @@ async def cb_env_edit_start(call: CallbackQuery, state: FSMContext) -> None:
     await _edit_or_send(call, text, kb)
 
 
-router.message(EnvEditState.waiting_input)
-
-
+@router.message(EnvEditState.waiting_input)
 async def msg_env_edit_input(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     name: str = data["container_name"]
     raw_lines = [line.strip() for line in (message.text or "").splitlines() if line.strip()]
 
-    # Удаляем сообщение пользователя, чтобы секреты не оставались в истории чата
     with contextlib.suppress(Exception):
         await message.delete()
 
@@ -425,7 +486,7 @@ async def alert_loop(bot: Bot) -> None:
     while True:
         await asyncio.sleep(settings.check_interval_sec)
         try:
-            _, temp, disk_pct = await get_system_summary()
+            temp, disk_pct = await record_metrics()
 
             if temp is not None:
                 if temp >= settings.temp_alert_c and not temp_alerted:
@@ -502,6 +563,7 @@ async def async_main() -> None:
     await bot.set_my_commands(
         [
             BotCommand(command="status", description="🍓 Raspberry Pi system summary"),
+            BotCommand(command="charts", description="📈 System metrics charts (6h/12h/24h)"),
             BotCommand(command="docker", description="🐳 Manage Docker containers"),
             BotCommand(command="tailscale", description="🌐 Tailscale & Funnel status"),
             BotCommand(command="prune", description="🧹 Prune dangling Docker images"),

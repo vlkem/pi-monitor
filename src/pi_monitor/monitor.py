@@ -1,11 +1,18 @@
 import asyncio
+import io
 import re
 import subprocess
 import time
+from collections import deque
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import docker
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.dates as mdates
+import matplotlib.pyplot as plt
 import psutil
 
 
@@ -18,12 +25,23 @@ class ContainerInfo:
     created_at: str
 
 
+@dataclass(slots=True)
+class MetricPoint:
+    ts: datetime
+    temp: float | None
+    cpu: float
+    ram: float
+
+
+# Храним до 24 часов при интервале 60 сек
+METRICS_HISTORY: deque[MetricPoint] = deque(maxlen=1440)
+
+
 def format_docker_time(iso_str: str) -> str:
     """Конвертирует RFC3339-время Docker (с наносекундами) в локальное читаемое время."""
     if not iso_str or iso_str.startswith("0001-01-01"):
         return "never"
     try:
-        # Обрезаем наносекунды до микросекунд (6 знаков) и меняем Z на +00:00
         cleaned = re.sub(r"\.(\d{6})\d+", r".\1", iso_str).replace("Z", "+00:00")
         dt = datetime.fromisoformat(cleaned).astimezone()
         return dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -80,6 +98,72 @@ def _level_icon(val: float, warn: float, crit: float) -> str:
     if val >= warn:
         return "🟡"
     return "🟢"
+
+
+def record_metrics_sync() -> tuple[float | None, float]:
+    """Снимает текущие метрики, сохраняет точку в историю и возвращает (temp, disk_pct)."""
+    cpu = psutil.cpu_percent(interval=0.4)
+    ram = psutil.virtual_memory().percent
+    disk_pct = psutil.disk_usage("/").percent
+    temp = _read_cpu_temp()
+
+    METRICS_HISTORY.append(MetricPoint(ts=datetime.now(), temp=temp, cpu=cpu, ram=ram))
+    return temp, disk_pct
+
+
+def render_metrics_chart_sync(hours: int = 24) -> bytes | None:
+    cutoff = datetime.now() - timedelta(hours=hours)
+    points = [p for p in METRICS_HISTORY if p.ts >= cutoff]
+    if len(points) < 2:
+        return None
+
+    times = [p.ts for p in points]
+    temps = [p.temp for p in points]
+    cpus = [p.cpu for p in points]
+    rams = [p.ram for p in points]
+
+    plt.style.use("dark_background")
+    fig, axes = plt.subplots(3, 1, figsize=(9, 7), sharex=True, dpi=120)
+    fig.patch.set_facecolor("#1e1e2e")
+
+    # 1. Температура
+    ax = axes[0]
+    ax.set_facecolor("#181825")
+    valid_t = [(t, v) for t, v in zip(times, temps, strict=True) if v is not None]
+    if valid_t:
+        ax.plot([x[0] for x in valid_t], [x[1] for x in valid_t], color="#f38ba8", linewidth=1.8)
+        ax.fill_between([x[0] for x in valid_t], [x[1] for x in valid_t], color="#f38ba8", alpha=0.15)
+        ax.axhline(75, color="#fab387", linestyle="--", linewidth=0.9, alpha=0.7)
+    ax.set_ylabel("Temp °C", color="#cdd6f4")
+    ax.set_title(f"Raspberry Pi 5 — Last {hours}h", color="#cdd6f4", fontsize=12, pad=10)
+    ax.grid(True, alpha=0.15)
+
+    # 2. CPU
+    ax = axes[1]
+    ax.set_facecolor("#181825")
+    ax.plot(times, cpus, color="#89b4fa", linewidth=1.6)
+    ax.fill_between(times, cpus, color="#89b4fa", alpha=0.15)
+    ax.set_ylim(0, 100)
+    ax.set_ylabel("CPU %", color="#cdd6f4")
+    ax.grid(True, alpha=0.15)
+
+    # 3. RAM
+    ax = axes[2]
+    ax.set_facecolor("#181825")
+    ax.plot(times, rams, color="#a6e3a1", linewidth=1.6)
+    ax.fill_between(times, rams, color="#a6e3a1", alpha=0.15)
+    ax.set_ylim(0, 100)
+    ax.set_ylabel("RAM %", color="#cdd6f4")
+    ax.grid(True, alpha=0.15)
+
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
+    fig.autofmt_xdate(rotation=30)
+    plt.tight_layout()
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", facecolor=fig.get_facecolor())
+    plt.close(fig)
+    return buf.getvalue()
 
 
 def get_system_summary_sync() -> tuple[str, float | None, float]:
@@ -205,14 +289,12 @@ def update_container_env_sync(name: str, changes: dict[str, str | None], restart
         host_config = attrs.get("HostConfig") or {}
         networks = (attrs.get("NetworkSettings") or {}).get("Networks") or {}
 
-        # Собираем словарь текущих ENV
         env_map: dict[str, str] = {}
         for item in config.get("Env") or []:
             if "=" in item:
                 k, v = item.split("=", 1)
                 env_map[k] = v
 
-        # Применяем изменения
         for k, v in changes.items():
             if v is None:
                 env_map.pop(k, None)
@@ -221,7 +303,6 @@ def update_container_env_sync(name: str, changes: dict[str, str | None], restart
 
         new_env = [f"{k}={v}" for k, v in env_map.items()]
 
-        # Сетевая конфигурация (первая сеть при создании, остальные подключим после)
         net_names = list(networks.keys())
         networking_config = None
         if net_names:
@@ -236,7 +317,6 @@ def update_container_env_sync(name: str, changes: dict[str, str | None], restart
                 }
             }
 
-        # Безопасная замена: останавливаем и переименовываем старый контейнер
         backup_name = f"{name}_bak_{int(time.time())}"
         if was_running:
             old.stop(timeout=10)
@@ -259,7 +339,6 @@ def update_container_env_sync(name: str, changes: dict[str, str | None], restart
             )
             new_container = client.containers.get(created["Id"])
 
-            # Подключаем дополнительные сети, если их было несколько
             for extra_net in net_names[1:]:
                 net_obj = client.networks.get(extra_net)
                 extra_cfg = networks[extra_net]
@@ -272,7 +351,6 @@ def update_container_env_sync(name: str, changes: dict[str, str | None], restart
             status_note = "recreated and started" if (restart or was_running) else "recreated (stopped)"
             return f"✅ Container <b>{name}</b> {status_note}."
         except Exception:
-            # Откатываем старый контейнер при любой ошибке
             old.rename(name)
             if was_running:
                 old.start()
@@ -315,6 +393,14 @@ def prune_docker_sync() -> str:
 
 def reboot_host_sync() -> str:
     return _run_cmd(["sudo", "/sbin/reboot"])
+
+
+async def record_metrics() -> tuple[float | None, float]:
+    return await asyncio.to_thread(record_metrics_sync)
+
+
+async def render_metrics_chart(hours: int = 24) -> bytes | None:
+    return await asyncio.to_thread(render_metrics_chart_sync, hours)
 
 
 async def get_system_summary() -> tuple[str, float | None, float]:

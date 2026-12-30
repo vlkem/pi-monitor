@@ -517,3 +517,7 @@ async def list_saved_wifi() -> list[WifiNetwork]:
 
 async def switch_wifi(uuid: str) -> str:
     return await asyncio.to_thread(switch_wifi_sync, uuid)
+
+
+async def get_current_wifi() -> tuple[str | None, int | None]:
+    return await asyncio.to_thread(get_current_wifi_sync)

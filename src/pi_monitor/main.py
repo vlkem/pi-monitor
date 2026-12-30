@@ -23,6 +23,7 @@ from pi_monitor.monitor import (
     format_docker_time,
     get_container_env,
     get_container_info,
+    get_current_wifi,
     get_system_summary,
     get_tailscale_summary,
     list_containers,
@@ -550,6 +551,7 @@ async def cb_reboot_yes(call: CallbackQuery) -> None:
 async def alert_loop(bot: Bot) -> None:
     known_down: set[str] = set()
     known_started_at: dict[str, str] = {}
+    known_wifi: str | None = None
     initialized = False
     temp_alerted = False
     disk_alerted = False
@@ -579,6 +581,25 @@ async def alert_loop(bot: Bot) -> None:
                 )
             elif disk_pct < settings.disk_alert_pct - 5:
                 disk_alerted = False
+
+            if settings.notify_wifi_change:
+                wifi_ssid, wifi_sig = await get_current_wifi()
+                if wifi_ssid:
+                    if known_wifi is None:
+                        known_wifi = wifi_ssid
+                    elif wifi_ssid != known_wifi:
+                        sig_str = f" ({wifi_sig}%)" if wifi_sig is not None else ""
+                        kb = InlineKeyboardMarkup(
+                            inline_keyboard=[[InlineKeyboardButton(text="📶 Switch Wi-Fi", callback_data="wifi")]]
+                        )
+                        await bot.send_message(
+                            settings.admin_id,
+                            f"📶 <b>Wi-Fi network changed!</b>\n"
+                            f"<code>{html.escape(known_wifi)}</code> → <code>{html.escape(wifi_ssid)}</code>{sig_str}",
+                            parse_mode="HTML",
+                            reply_markup=kb,
+                        )
+                        known_wifi = wifi_ssid
 
             containers = await list_containers()
             if not initialized:

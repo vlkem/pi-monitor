@@ -7,11 +7,14 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import pairwise
 
 import docker
 import matplotlib
 
 matplotlib.use("Agg")
+from pathlib import Path
+
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import psutil
@@ -32,6 +35,8 @@ class MetricPoint:
     temp: float | None
     cpu: float
     ram: float
+    fan_rpm: int | None = None
+    fan_state: int | None = None
 
 
 @dataclass(slots=True)
@@ -43,6 +48,47 @@ class WifiNetwork:
 
 # Храним до 24 часов при интервале 60 сек
 METRICS_HISTORY: deque[MetricPoint] = deque(maxlen=1440)
+
+
+def _read_fan_info() -> tuple[int | None, int | None]:
+    """Возвращает (rpm, level) для PWM-кулера Raspberry Pi 5."""
+    rpm: int | None = None
+    state: int | None = None
+
+    for hwmon in Path("/sys/class/hwmon").glob("hwmon*"):
+        try:
+            name = (hwmon / "name").read_text(encoding="utf-8").strip()
+            fan_file = hwmon / "fan1_input"
+            if fan_file.exists() and (name == "pwmfan" or rpm is None):
+                rpm = int(fan_file.read_text(encoding="utf-8").strip())
+                if name == "pwmfan":
+                    break
+        except (OSError, ValueError):
+            continue
+
+    for cdev in Path("/sys/class/thermal").glob("cooling_device*"):
+        try:
+            if (cdev / "type").read_text(encoding="utf-8").strip() == "pwm-fan":
+                state = int((cdev / "cur_state").read_text(encoding="utf-8").strip())
+                break
+        except (OSError, ValueError):
+            continue
+
+    return rpm, state
+
+
+def _is_fan_active(p: MetricPoint) -> bool:
+    if p.fan_rpm is not None:
+        return p.fan_rpm > 0
+    return (p.fan_state or 0) > 0
+
+
+def _format_duration(seconds: float) -> str:
+    mins = round(seconds / 60)
+    hours, rem_mins = divmod(mins, 60)
+    if hours:
+        return f"{hours}h {rem_mins}m"
+    return f"{rem_mins}m"
 
 
 def format_docker_time(iso_str: str) -> str:
@@ -114,8 +160,11 @@ def record_metrics_sync() -> tuple[float | None, float]:
     ram = psutil.virtual_memory().percent
     disk_pct = psutil.disk_usage("/").percent
     temp = _read_cpu_temp()
+    fan_rpm, fan_state = _read_fan_info()
 
-    METRICS_HISTORY.append(MetricPoint(ts=datetime.now(), temp=temp, cpu=cpu, ram=ram))
+    METRICS_HISTORY.append(
+        MetricPoint(ts=datetime.now(), temp=temp, cpu=cpu, ram=ram, fan_rpm=fan_rpm, fan_state=fan_state)
+    )
     return temp, disk_pct
 
 
@@ -134,7 +183,30 @@ def render_metrics_chart_sync(hours: int = 24) -> bytes | None:
     fig, axes = plt.subplots(3, 1, figsize=(9, 7), sharex=True, dpi=120)
     fig.patch.set_facecolor("#1e1e2e")
 
-    # 1. Температура
+    # Статистика работы кулера за выбранное окно
+    fan_present = any(p.fan_rpm is not None or p.fan_state is not None for p in points)
+    fan_title_part = ""
+    if fan_present:
+        active_sec = 0.0
+        total_sec = 0.0
+        starts = 0
+        for prev, curr in pairwise(points):
+            dt = (curr.ts - prev.ts).total_seconds()
+            if 0 < dt <= 300:
+                total_sec += dt
+                if _is_fan_active(prev):
+                    active_sec += dt
+            if not _is_fan_active(prev) and _is_fan_active(curr):
+                starts += 1
+
+        if active_sec > 0 and total_sec > 0:
+            pct = active_sec / total_sec * 100
+            starts_note = f", {starts}x" if starts else ", continuous"
+            fan_title_part = f"  •  Fan: {_format_duration(active_sec)} ({pct:.0f}%{starts_note})"
+        else:
+            fan_title_part = "  •  Fan: off"
+
+    # 1. Температура + кулер (вторая ось Y)
     ax = axes[0]
     ax.set_facecolor("#181825")
     valid_t = [(t, v) for t, v in zip(times, temps, strict=True) if v is not None]
@@ -142,9 +214,21 @@ def render_metrics_chart_sync(hours: int = 24) -> bytes | None:
         ax.plot([x[0] for x in valid_t], [x[1] for x in valid_t], color="#f38ba8", linewidth=1.8)
         ax.fill_between([x[0] for x in valid_t], [x[1] for x in valid_t], color="#f38ba8", alpha=0.15)
         ax.axhline(75, color="#fab387", linestyle="--", linewidth=0.9, alpha=0.7)
-    ax.set_ylabel("Temp °C", color="#cdd6f4")
-    ax.set_title(f"Raspberry Pi 5 — Last {hours}h", color="#cdd6f4", fontsize=12, pad=10)
+    ax.set_ylabel("Temp °C", color="#f38ba8")
+    ax.set_title(f"Raspberry Pi 5 — Last {hours}h{fan_title_part}", color="#cdd6f4", fontsize=11, pad=10)
     ax.grid(True, alpha=0.15)
+
+    valid_rpm = [(p.ts, p.fan_rpm) for p in points if p.fan_rpm is not None]
+    if valid_rpm and any(v > 0 for _, v in valid_rpm):
+        ax_fan = ax.twinx()
+        rpm_t = [x[0] for x in valid_rpm]
+        rpm_v = [x[1] for x in valid_rpm]
+        ax_fan.step(rpm_t, rpm_v, where="post", color="#89dceb", linewidth=1.0, alpha=0.75)
+        ax_fan.fill_between(rpm_t, rpm_v, step="post", color="#89dceb", alpha=0.12)
+        ax_fan.set_ylim(0, max(max(rpm_v) * 1.2, 3000))
+        ax_fan.set_ylabel("Fan RPM", color="#89dceb")
+        ax_fan.tick_params(axis="y", colors="#89dceb")
+        ax_fan.grid(False)
 
     # 2. CPU
     ax = axes[1]
@@ -215,12 +299,25 @@ def get_system_summary_sync() -> tuple[str, float | None, float]:
     else:
         wifi_str = "<code>disconnected / eth</code>"
 
+    fan_rpm, fan_state = _read_fan_info()
+    fan_line = ""
+    if fan_rpm is not None or fan_state is not None:
+        if fan_rpm and fan_rpm > 0:
+            lvl = f" (lvl {fan_state})" if fan_state else ""
+            fan_str = f"<code>{fan_rpm} RPM</code>{lvl}"
+        elif fan_state and fan_state > 0:
+            fan_str = f"<code>lvl {fan_state}</code>"
+        else:
+            fan_str = "<code>OFF</code>"
+        fan_line = f"🌀 <b>Fan:</b>  {fan_str}\n"
+
     now_str = datetime.now().strftime("%H:%M:%S")
 
     text = (
         f"🍓 <b>Raspberry Pi 5</b>  •  <code>{badge}</code>\n\n"
         "<blockquote>"
         f"🌡 <b>Temp:</b> <code>{temp_str}</code> {temp_icon}  |  ⚡ <b>Power:</b> {power_str}\n"
+        f"{fan_line}"
         f"🧠 <b>CPU:</b>  <code>{_bar(cpu)}</code> <b>{cpu:.0f}%</b> <i>(load {load1:.2f})</i>\n"
         f"💾 <b>RAM:</b>  <code>{_bar(ram.percent)}</code> <b>{ram.percent:.0f}%</b> "
         f"<i>({ram.used / 1024**3:.2f}/{ram.total / 1024**3:.2f} GB)</i>\n"

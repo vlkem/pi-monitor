@@ -26,10 +26,12 @@ from pi_monitor.monitor import (
     get_system_summary,
     get_tailscale_summary,
     list_containers,
+    list_saved_wifi,
     prune_docker,
     reboot_host,
     record_metrics,
     render_metrics_chart,
+    switch_wifi,
     update_container_env,
 )
 
@@ -70,12 +72,13 @@ def main_menu_kb() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="📈 Charts", callback_data="chart:24"),
-                InlineKeyboardButton(text="🌐 Tailscale", callback_data="tailscale"),
+                InlineKeyboardButton(text="📶 Wi-Fi", callback_data="wifi"),
             ],
             [
+                InlineKeyboardButton(text="🌐 Tailscale", callback_data="tailscale"),
                 InlineKeyboardButton(text="🧹 Prune Docker", callback_data="prune"),
-                InlineKeyboardButton(text="♻️ Reboot Pi", callback_data="reboot_ask"),
             ],
+            [InlineKeyboardButton(text="♻️ Reboot Pi", callback_data="reboot_ask")],
         ]
     )
 
@@ -136,6 +139,64 @@ async def _edit_or_send(call: CallbackQuery, text: str, kb: InlineKeyboardMarkup
             with contextlib.suppress(Exception):
                 await call.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
     await call.answer()
+
+
+async def _build_wifi_view() -> tuple[str, InlineKeyboardMarkup]:
+    networks = await list_saved_wifi()
+    rows: list[list[InlineKeyboardButton]] = []
+    for name, active in networks:
+        icon = "🟢" if active else "⚪"
+        rows.append([InlineKeyboardButton(text=f"{icon} {name}", callback_data=f"wifi:set:{name}")])
+    rows.append(
+        [
+            InlineKeyboardButton(text="🔄 Refresh", callback_data="wifi"),
+            InlineKeyboardButton(text="⬅️ Back", callback_data="dash"),
+        ]
+    )
+    text = (
+        "📶 <b>Saved Wi-Fi Networks:</b>\nSelect a network to switch."
+        if networks
+        else "📶 No saved Wi-Fi networks found."
+    )
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "wifi")
+async def cb_wifi(call: CallbackQuery) -> None:
+    text, kb = await _build_wifi_view()
+    await _edit_or_send(call, text, kb)
+
+
+@router.callback_query(F.data.startswith("wifi:set:"))
+async def cb_wifi_switch(call: CallbackQuery) -> None:
+    if not call.data:
+        return
+    name = call.data.removeprefix("wifi:set:")
+    await call.answer(f"Switching to {name}...")
+
+    if isinstance(call.message, Message):
+        with contextlib.suppress(Exception):
+            await call.message.edit_text(
+                f"📶 Switching Wi-Fi to <b>{html.escape(name)}</b>...\n<i>Connection will drop for a few seconds.</i>",
+                parse_mode="HTML",
+            )
+
+    try:
+        res = await switch_wifi(name)
+    except Exception as err:
+        res = f"❌ Wi-Fi switch error: {html.escape(str(err))}"
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📶 Wi-Fi list", callback_data="wifi"),
+                InlineKeyboardButton(text="⬅️ Main menu", callback_data="dash"),
+            ]
+        ]
+    )
+    if isinstance(call.message, Message):
+        with contextlib.suppress(Exception):
+            await call.message.edit_text(res, parse_mode="HTML", reply_markup=kb)
 
 
 @router.message(CommandStart())

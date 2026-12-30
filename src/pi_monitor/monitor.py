@@ -200,6 +200,13 @@ def get_system_summary_sync() -> tuple[str, float | None, float]:
     else:
         badge = "🟢 All systems operational"
 
+    wifi_ssid, wifi_sig = get_current_wifi_sync()
+    if wifi_ssid:
+        sig_str = f" ({wifi_sig}%)" if wifi_sig is not None else ""
+        wifi_str = f"<code>{wifi_ssid}</code>{sig_str}"
+    else:
+        wifi_str = "<code>disconnected / eth</code>"
+
     now_str = datetime.now().strftime("%H:%M:%S")
 
     text = (
@@ -213,6 +220,7 @@ def get_system_summary_sync() -> tuple[str, float | None, float]:
         f"<i>({disk.used / 1024**3:.1f}/{disk.total / 1024**3:.1f} GB)</i>"
         "</blockquote>\n\n"
         f"🐳 <b>Docker:</b> {docker_str}\n"
+        f"📶 <b>Wi-Fi:</b> {wifi_str}\n"
         f"⏱ <b>Uptime:</b> <code>{_format_uptime()}</code>  •  🕒 <code>{now_str}</code>"
     )
     return text, temp, disk.percent
@@ -437,3 +445,54 @@ async def get_container_env(name: str) -> list[str]:
 
 async def update_container_env(name: str, changes: dict[str, str | None], restart: bool = True) -> str:
     return await asyncio.to_thread(update_container_env_sync, name, changes, restart)
+
+
+def get_current_wifi_sync() -> tuple[str | None, int | None]:
+    """Возвращает (SSID, signal_pct) активной Wi-Fi сети или (None, None)."""
+    out = _run_cmd(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi"])
+    for line in out.splitlines():
+        parts = line.split(":")
+        if len(parts) >= 3 and parts[0] == "yes":
+            ssid = parts[1] or "hidden"
+            try:
+                signal = int(parts[2])
+            except ValueError:
+                signal = None
+            return ssid, signal
+    return None, None
+
+
+def list_saved_wifi_sync() -> list[tuple[str, bool]]:
+    """Возвращает список сохранённых Wi-Fi подключений: [(name, is_active), ...]."""
+    out = _run_cmd(["nmcli", "-t", "-f", "NAME,TYPE,DEVICE", "connection", "show"])
+    networks: list[tuple[str, bool]] = []
+    for line in out.splitlines():
+        parts = line.split(":")
+        if len(parts) >= 3 and parts[1] == "802-11-wireless":
+            name = parts[0]
+            is_active = bool(parts[2].strip())
+            networks.append((name, is_active))
+    return sorted(networks, key=lambda x: (not x[1], x[0].lower()))
+
+
+def switch_wifi_sync(conn_name: str) -> str:
+    """Переключает малинку на указанную сохранённую Wi-Fi сеть."""
+    res = subprocess.run(
+        ["sudo", "/usr/bin/nmcli", "connection", "up", conn_name],
+        capture_output=True,
+        text=True,
+        timeout=25,
+        check=False,
+    )
+    if res.returncode == 0:
+        return f"✅ Connected to <b>{conn_name}</b>."
+    err = (res.stderr or res.stdout).strip() or "unknown error"
+    return f"❌ Failed to switch to <b>{conn_name}</b>:\n<pre>{err[:1000]}</pre>"
+
+
+async def list_saved_wifi() -> list[tuple[str, bool]]:
+    return await asyncio.to_thread(list_saved_wifi_sync)
+
+
+async def switch_wifi(conn_name: str) -> str:
+    return await asyncio.to_thread(switch_wifi_sync, conn_name)

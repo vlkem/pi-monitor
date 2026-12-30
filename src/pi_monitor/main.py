@@ -144,9 +144,9 @@ async def _edit_or_send(call: CallbackQuery, text: str, kb: InlineKeyboardMarkup
 async def _build_wifi_view() -> tuple[str, InlineKeyboardMarkup]:
     networks = await list_saved_wifi()
     rows: list[list[InlineKeyboardButton]] = []
-    for name, active in networks:
-        icon = "🟢" if active else "⚪"
-        rows.append([InlineKeyboardButton(text=f"{icon} {name}", callback_data=f"wifi:set:{name}")])
+    for net in networks:
+        icon = "🟢" if net.active else "⚪"
+        rows.append([InlineKeyboardButton(text=f"{icon} {net.ssid}", callback_data=f"wifi:set:{net.uuid}")])
     rows.append(
         [
             InlineKeyboardButton(text="🔄 Refresh", callback_data="wifi"),
@@ -171,18 +171,18 @@ async def cb_wifi(call: CallbackQuery) -> None:
 async def cb_wifi_switch(call: CallbackQuery) -> None:
     if not call.data:
         return
-    name = call.data.removeprefix("wifi:set:")
-    await call.answer(f"Switching to {name}...")
+    uuid = call.data.removeprefix("wifi:set:")
+    await call.answer("Switching Wi-Fi...")
 
     if isinstance(call.message, Message):
         with contextlib.suppress(Exception):
             await call.message.edit_text(
-                f"📶 Switching Wi-Fi to <b>{html.escape(name)}</b>...\n<i>Connection will drop for a few seconds.</i>",
+                "📶 Switching Wi-Fi...\n<i>Connection will drop for a few seconds.</i>",
                 parse_mode="HTML",
             )
 
     try:
-        res = await switch_wifi(name)
+        res = await switch_wifi(uuid)
     except Exception as err:
         res = f"❌ Wi-Fi switch error: {html.escape(str(err))}"
 

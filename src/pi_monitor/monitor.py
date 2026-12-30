@@ -1,4 +1,5 @@
 import asyncio
+import html
 import io
 import re
 import subprocess
@@ -31,6 +32,13 @@ class MetricPoint:
     temp: float | None
     cpu: float
     ram: float
+
+
+@dataclass(slots=True)
+class WifiNetwork:
+    uuid: str
+    ssid: str
+    active: bool
 
 
 # Храним до 24 часов при интервале 60 сек
@@ -447,6 +455,17 @@ async def update_container_env(name: str, changes: dict[str, str | None], restar
     return await asyncio.to_thread(update_container_env_sync, name, changes, restart)
 
 
+def _get_conn_ssid(uuid: str) -> str:
+    res = subprocess.run(
+        ["nmcli", "-g", "802-11-wireless.ssid", "connection", "show", "uuid", uuid],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
 def get_current_wifi_sync() -> tuple[str | None, int | None]:
     """Возвращает (SSID, signal_pct) активной Wi-Fi сети или (None, None)."""
     out = _run_cmd(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi"])
@@ -462,37 +481,39 @@ def get_current_wifi_sync() -> tuple[str | None, int | None]:
     return None, None
 
 
-def list_saved_wifi_sync() -> list[tuple[str, bool]]:
-    """Возвращает список сохранённых Wi-Fi подключений: [(name, is_active), ...]."""
-    out = _run_cmd(["nmcli", "-t", "-f", "NAME,TYPE,DEVICE", "connection", "show"])
-    networks: list[tuple[str, bool]] = []
+def list_saved_wifi_sync() -> list[WifiNetwork]:
+    """Возвращает сохранённые Wi-Fi подключения с реальным SSID и UUID."""
+    out = _run_cmd(["nmcli", "-t", "-f", "UUID,TYPE,DEVICE,NAME", "connection", "show"])
+    networks: list[WifiNetwork] = []
     for line in out.splitlines():
-        parts = line.split(":")
-        if len(parts) >= 3 and parts[1] == "802-11-wireless":
-            name = parts[0]
-            is_active = bool(parts[2].strip())
-            networks.append((name, is_active))
-    return sorted(networks, key=lambda x: (not x[1], x[0].lower()))
+        parts = line.split(":", 3)
+        if len(parts) < 4 or parts[1] != "802-11-wireless":
+            continue
+        uuid, _, device, profile_name = parts
+        ssid = _get_conn_ssid(uuid) or profile_name.replace(r"\:", ":")
+        networks.append(WifiNetwork(uuid=uuid, ssid=ssid, active=bool(device.strip())))
+    return sorted(networks, key=lambda x: (not x.active, x.ssid.lower()))
 
 
-def switch_wifi_sync(conn_name: str) -> str:
-    """Переключает малинку на указанную сохранённую Wi-Fi сеть."""
+def switch_wifi_sync(uuid: str) -> str:
+    """Переключает малинку на сохранённую Wi-Fi сеть по UUID."""
+    label = _get_conn_ssid(uuid) or uuid
     res = subprocess.run(
-        ["sudo", "/usr/bin/nmcli", "connection", "up", conn_name],
+        ["sudo", "/usr/bin/nmcli", "connection", "up", "uuid", uuid],
         capture_output=True,
         text=True,
         timeout=25,
         check=False,
     )
     if res.returncode == 0:
-        return f"✅ Connected to <b>{conn_name}</b>."
+        return f"✅ Connected to <b>{html.escape(label)}</b>."
     err = (res.stderr or res.stdout).strip() or "unknown error"
-    return f"❌ Failed to switch to <b>{conn_name}</b>:\n<pre>{err[:1000]}</pre>"
+    return f"❌ Failed to switch to <b>{html.escape(label)}</b>:\n<pre>{html.escape(err[:1000])}</pre>"
 
 
-async def list_saved_wifi() -> list[tuple[str, bool]]:
+async def list_saved_wifi() -> list[WifiNetwork]:
     return await asyncio.to_thread(list_saved_wifi_sync)
 
 
-async def switch_wifi(conn_name: str) -> str:
-    return await asyncio.to_thread(switch_wifi_sync, conn_name)
+async def switch_wifi(uuid: str) -> str:
+    return await asyncio.to_thread(switch_wifi_sync, uuid)
